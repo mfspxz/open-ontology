@@ -4,6 +4,12 @@
 //! under a single Ed25519 signature whose public key rides in the bundle.
 //! Verification is tiered (SPEC §4.2) so a third party gets an honest,
 //! per-tier verdict instead of a single pass/fail.
+//!
+//! TRUST ANCHOR: the embedded `signer_pubkey` proves only self-consistency.
+//! A *provenance* verdict requires the caller to pin the expected signer
+//! (`verify_bundle`'s `signer_pin`): the embedded key is compared against
+//! the pin, never used as the pin. Without a pin — or with zero receipts —
+//! the report's `provenance` tier fails and `overall` is false.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -104,6 +110,11 @@ pub struct VerifyReport {
     pub ontology_binding: TierResult,
     pub authority_auth: Option<TierResult>,
     pub ontology_validity: TierResult,
+    /// Provenance: signer matches a caller-supplied pin AND a non-empty
+    /// receipt history binds the ontology. Kept separate from
+    /// `authenticity` (self-consistency) so an unanchored or empty
+    /// bundle can never fold into `overall: true`.
+    pub provenance: TierResult,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,8 +129,12 @@ fn tier(pass: bool, detail: impl Into<String>) -> TierResult {
 
 /// Third-party offline verification (SPEC §4.2). `seal_key`, when `Some`,
 /// additionally runs tier T3 (per-envelope HS256 authenticity); when `None`,
-/// T3 is reported as not-checked.
-pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
+/// T3 is reported as not-checked. `signer_pin`, when `Some`, is the
+/// caller-pinned expected signer pubkey (hex): the bundle's embedded
+/// `signer_pubkey` must equal it or T1 fails. When `None`, T1 proves
+/// self-consistency only and the `provenance` tier fails — an unanchored
+/// bundle never reaches `overall: true`.
+pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>, signer_pin: Option<&str>) -> VerifyReport {
     let fail = |t1: TierResult, t2: TierResult, t3: TierResult, t4: TierResult, auth: Option<TierResult>| VerifyReport {
         overall: false,
         authenticity: t1,
@@ -127,6 +142,7 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
         ontology_binding: t3,
         authority_auth: auth,
         ontology_validity: t4,
+        provenance: tier(false, "not proven (verification failed before provenance could be established)"),
     };
 
     // --- shape gate ---
@@ -140,7 +156,7 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
         );
     }
 
-    // --- T1: bundle signature ---
+    // --- T1: bundle signature (checked against the pin when supplied) ---
     let t1 = (|| -> Result<String, Error> {
         let pubkey_hex = bundle
             .get("signer_pubkey")
@@ -151,10 +167,23 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
             .and_then(|s| s.as_str())
             .ok_or_else(|| Error::Bundle("missing bundle_sig — rejected, not downgraded".into()))?;
         let vk = keys::parse_pubkey(pubkey_hex)?;
+        if let Some(pin_hex) = signer_pin {
+            let pin = keys::parse_pubkey(pin_hex)
+                .map_err(|e| Error::Bundle(format!("caller-supplied signer pin is not a valid pubkey: {}", e)))?;
+            if pin.as_bytes() != vk.as_bytes() {
+                return Err(Error::Bundle(
+                    "signer_pubkey does not match the caller-supplied pin — the embedded key is never its own anchor".into(),
+                ));
+            }
+        }
         let sig = keys::parse_sig(sig_str)?;
         let bytes = signing_bytes(bundle)?;
         keys::verify_sig(&vk, &sig, bytes.as_bytes())?;
-        Ok(format!("Ed25519 signature valid (pubkey {}…)", &pubkey_hex[..16.min(pubkey_hex.len())]))
+        let base = format!("Ed25519 signature valid (pubkey {}…)", &pubkey_hex[..16.min(pubkey_hex.len())]);
+        Ok(match signer_pin {
+            Some(_) => format!("{} — matches the caller-supplied pin", base),
+            None => format!("{} — SELF-CONSISTENCY ONLY (no signer pin supplied)", base),
+        })
     })();
     let t1 = match t1 {
         Ok(d) => tier(true, d),
@@ -199,7 +228,7 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
             .map_err(|e| Error::Bundle(format!("ontology shape error: {}", e)))?;
         let expect = ontology::ontology_hash(&onto)?;
         let first = receipts.first().ok_or_else(|| Error::Bundle(
-            "empty receipt chain — nothing binds the ontology to a proof history (unproven, still portable)".into()
+            "empty receipt chain — nothing binds the ontology to a proof history (not proven)".into()
         ))?;
         let got = first
             .get("payload").and_then(|p| p.get("ontology_hash")).and_then(|h| h.as_str())
@@ -212,7 +241,11 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
     })();
     let t3 = match t3 {
         Ok(t) => t,
-        Err(Error::Bundle(m)) if m.contains("empty receipt chain") => tier(true, m),
+        // Zero receipts is NOT a pass on any tier: an empty chain binds
+        // nothing, so ontology binding fails as not-proven. (Previously
+        // this converted to tier(true) — "(unproven, still portable)" —
+        // letting a zero-receipt bundle reach overall:true.)
+        Err(Error::Bundle(m)) if m.contains("empty receipt chain") => tier(false, m),
         Err(e) => tier(false, format!("T3 FAILED: {}", e)),
     };
 
@@ -240,8 +273,24 @@ pub fn verify_bundle(bundle: &Value, seal_key: Option<&[u8]>) -> VerifyReport {
         Err(e) => tier(false, format!("authority authenticity FAILED: {}", e)),
     });
 
-    let overall = t1.pass && t2.pass && t3.pass && t4.pass && auth.as_ref().map(|a| a.pass).unwrap_or(true);
-    VerifyReport { overall, authenticity: t1, chain_integrity: t2, ontology_binding: t3, authority_auth: auth, ontology_validity: t4 }
+    // --- provenance: pinned signer + non-empty bound history ---
+    // Separate from authenticity on purpose: T1 alone proves the bundle
+    // is consistent with the key embedded in it. Provenance additionally
+    // requires that key to be the caller's pin and the history non-empty.
+    let provenance = if receipts.is_empty() {
+        tier(false, "not proven: zero receipts — no proof history binds this ontology")
+    } else if signer_pin.is_none() {
+        tier(false, "not proven: no signer pin supplied — authenticity above is self-consistency only")
+    } else {
+        tier(true, format!(
+            "signer matches the caller-supplied pin; {} receipt(s) bind the ontology to a proof history",
+            receipts.len()
+        ))
+    };
+
+    let overall = t1.pass && t2.pass && t3.pass && t4.pass && provenance.pass
+        && auth.as_ref().map(|a| a.pass).unwrap_or(true);
+    VerifyReport { overall, authenticity: t1, chain_integrity: t2, ontology_binding: t3, authority_auth: auth, ontology_validity: t4, provenance }
 }
 
 #[cfg(test)]

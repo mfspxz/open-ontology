@@ -42,9 +42,13 @@ enum Op {
         #[arg(long)] out: String,
     },
     /// Third-party offline verification: tiered report, exit 0 iff all pass.
+    /// Without `--signer-pin` the provenance tier fails by design: the
+    /// bundle's embedded key proves self-consistency only.
     Verify {
         bundle: String,
         #[arg(long)] seal_key: Option<String>,
+        /// Expected signer pubkey (hex) pinned out-of-band.
+        #[arg(long)] signer_pin: Option<String>,
     },
 }
 
@@ -137,6 +141,7 @@ fn print_report(rep: &bundle::VerifyReport) {
         None => println!("[SKIP] T3b authority auth: no HMAC key supplied — integrity-only tier"),
     }
     show("T4 ontology validity ", &rep.ontology_validity);
+    show("provenance           ", &rep.provenance);
     println!("overall: {}", if rep.overall { "PASS" } else { "FAIL" });
 }
 
@@ -160,11 +165,11 @@ fn main() -> Result<()> {
             std::fs::write(&out, canon)?;
             println!("signed bundle -> {}", out);
         }
-        Op::Verify { bundle, seal_key } => {
+        Op::Verify { bundle, seal_key, signer_pin } => {
             let doc = std::fs::read_to_string(&bundle).with_context(|| format!("reading {}", bundle))?;
             let v: Value = serde_json::from_str(&doc)?;
             let key = seal_key.map(|p| read_hex_key(&p)).transpose()?;
-            let rep = bundle::verify_bundle(&v, key.as_deref());
+            let rep = bundle::verify_bundle(&v, key.as_deref(), signer_pin.as_deref());
             print_report(&rep);
             if !rep.overall {
                 std::process::exit(1);
